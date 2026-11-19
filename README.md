@@ -87,7 +87,7 @@ Each service owns its own PostgreSQL database and migrations:
 | Database | Owner | Content |
 | --- | --- | --- |
 | `professional_services` | Backoffice | Business data, sessions, event outbox |
-| `psp_sef` | SEF service | Durable SEF submissions and synchronization jobs |
+| `psp_sef` | SEF service | Durable SEF submissions, synchronization jobs and status changes observed on SEF |
 | `psp_tasks` | Task service | Tasks opened and closed by events |
 | `psp_audit` | Audit service | Audit events |
 
@@ -135,7 +135,7 @@ flowchart LR
 | Deployable | Responsibility |
 | --- | --- |
 | **Backoffice** | The main application: REST API, security, matters, parties, staff, companies, documents, invoicing, leave, dashboard. Assembled from domain modules. |
-| **psp-sef** | Isolated integration with the government e-invoicing system: accepts invoices from the backoffice, sends them with retries, follows their status and discovers incoming invoices. Holds the SEF API keys; nothing else does. |
+| **psp-sef** | Isolated integration with the government e-invoicing system: accepts invoices from the backoffice, sends them with retries, follows their status, discovers incoming invoices and detects status changes made outside the application. Holds the SEF API keys; nothing else does. |
 | **psp-tasks** | Generic task service. Modules open and close tasks through events; the service knows nothing about leave or invoices. |
 | **psp-audit** | Stores audit events from the event stream; the backoffice reads them for the audit screen. |
 | **psp-realtime** | WebSocket/STOMP gateway that pushes live updates (currently the number of open tasks) to the browser. |
@@ -318,6 +318,26 @@ stateDiagram-v2
 
 The same service also **discovers incoming invoices and invoices created directly on SEF**, downloads their XML and PDF, and the backoffice parses the UBL, matches or creates the business partner and records them.
 
+#### Status changes made outside the application
+
+An invoice can also change on SEF without PSP: the buyer approves or rejects an outgoing invoice, the seller reverses an incoming one, or someone uses the SEF portal directly. psp-sef learns about these changes from two sources and reconciles them with the application's own actions:
+
+```mermaid
+flowchart LR
+    N["SEF notifications<br/>(near real time)"] --> INBOX["inbox<br/>verify status on SEF"]
+    C["daily SEF change list<br/>(05:00, previous day)"] --> REC
+    INBOX --> REC{"record once per<br/>SEF event ID"}
+    REC -- "matches an own pending<br/>or confirmed action" --> OWN["ignored:<br/>confirmed by our own flow"]
+    REC -- "otherwise" --> EXT["external change"]
+    EXT --> BO["backoffice:<br/>new revision, new status"]
+    OWN -. "own action later fails" .-> EXT
+```
+
+- **Two sources, one record.** Notifications arrive within seconds; the daily change list is the safety net when a notification is lost. Every SEF event is stored exactly once (unique per company, direction and event ID), so the second source is a harmless duplicate.
+- **Own actions are not reported twice.** A change caused by the application's own approve, reject or reversal is matched to its submission, including while the submission is still waiting for its confirmation, and ignored. If that action later fails because someone already made the same change on the portal, the change is released and applied as external.
+- **The backoffice stays the authority on invoice state.** It applies a change as a new invoice revision that names who made it (the counterparty or the company's own portal user), drops changes older than the last one applied, answers `409` while its own action for the same status is still pending (psp-sef retries with backoff), and treats an already reached status as a no-op.
+- **Consistent reporting.** An incoming invoice reversed by the seller is no longer counted as an expense on the dashboard.
+
 ### Data Model
 
 A simplified view of the core business schema (technical columns such as timestamps and optimistic-lock versions are omitted):
@@ -420,7 +440,7 @@ Thirty-plus Maven modules split by domain and by contract vs. implementation kee
 Business changes and their events are committed atomically; consumers are idempotent and tolerate redelivery and out-of-order events. A generic task service is driven entirely by events, so new workflows (for example invoice approvals) can reuse it without code changes in the service.
 
 **3. Resilient government e-invoicing integration.**
-A durable submission state machine with atomic claims, exponential backoff, recovery of abandoned claims, a stable idempotency key per invoice and separate workers for dispatch, status tracking, document download and failure callbacks. Incoming invoices and invoices created directly on SEF are discovered and imported, including UBL parsing and partner matching.
+A durable submission state machine with atomic claims, exponential backoff, recovery of abandoned claims, a stable idempotency key per invoice and separate workers for dispatch, status tracking, document download and failure callbacks. Incoming invoices and invoices created directly on SEF are discovered and imported, including UBL parsing and partner matching. Status changes made outside the application arrive through SEF notifications with a daily change list as a fallback, are deduplicated per SEF event and reconciled with the application's own pending actions.
 
 **4. Complete invoicing domain.**
 Drafts and immutable issued revisions, five document types (invoice, advance invoice, pro-forma, credit note, debit note) with per-company, per-type, per-year numbering under row locks, pro-forma conversion, balances that account for notes and payments, multi-currency documents with exchange rates, bilingual PDFs, and an activity report appended to the invoice PDF via headless LibreOffice conversion.
@@ -453,7 +473,7 @@ Integration tests against real PostgreSQL with Testcontainers, frontend unit tes
 | Companies, organization settings, parties and bank accounts | Done |
 | Matters, participants, teams, rates, sub-matters | Done |
 | Activities and activity reports (Word, PDF) | Done |
-| Invoicing and SEF integration | Done; additional document types being verified on the SEF test environment |
+| Invoicing and SEF integration | Done; additional document types and SEF notifications being verified on the SEF test environment |
 | Document management (Alfresco) | Done; per-user access control in progress |
 | Annual leave and task service | Done |
 | Real-time task badges | Done |
