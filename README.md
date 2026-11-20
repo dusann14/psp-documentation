@@ -1,6 +1,6 @@
 # PSP — Professional Services Platform
 
-**Practice management for law firms and consulting companies: matters, clients, staff, documents, invoicing with Serbian e-invoicing (SEF), annual leave and real-time notifications.**
+**Practice management for law firms and consulting companies: matters, clients, staff, documents, invoicing with Serbian e-invoicing (SEF), annual leave, an internal news feed and real-time notifications.**
 
 > **Status:** commercial product in active development (started September 2026).
 > This repository contains the public documentation and architecture overview. The frontend and backend source code are kept in private repositories (see [Code Access](#code-access)).
@@ -16,6 +16,7 @@
    - [Authentication and Client–Server Communication](#authentication-and-clientserver-communication)
    - [Event-Driven Communication](#event-driven-communication)
    - [Real-Time Notifications](#real-time-notifications)
+   - [News Feed](#news-feed)
    - [Electronic Invoicing (SEF) Flow](#electronic-invoicing-sef-flow)
    - [Data Model](#data-model)
    - [Lifecycles](#lifecycles)
@@ -43,6 +44,7 @@ PSP puts the daily work of a firm into one application built around the **Matter
 - **Document management** backed by **Alfresco** (organization, staff and matter documents, administrator-defined categories).
 - **Annual leave** — work calendar, entitlements with carry-over, requests with substitutes and unanimous approval, cancellation and early return, team calendar.
 - **Tasks and real-time badges** — approvals become tasks, and the menu shows how many are waiting, updated live.
+- **News feed** — an internal bulletin board for the selected company: announcements, events and birthday greetings with images, reactions and comments, an unread badge in the menu and live notifications for important posts. Birthdays are announced only with the employee's own consent.
 - **Audit log** of security and business events, and a **dashboard** with revenue and receivables per currency.
 
 The product is **single-tenant**: each customer gets its own deployment and database. One installation can hold several legal entities (companies), and all business data is scoped to the company the user has selected.
@@ -119,7 +121,7 @@ flowchart LR
     K --> TSK["psp-tasks"]
     TSK --> TSKDB[("PostgreSQL<br/>tasks")]
     TSK -- "task count snapshots" --> K
-    K --> RT
+    K -- "count snapshots, news events" --> RT
 
     BO -- "REST + service token" --> TSK
     BO -- "REST + service token" --> AUD
@@ -134,11 +136,11 @@ flowchart LR
 
 | Deployable | Responsibility |
 | --- | --- |
-| **Backoffice** | The main application: REST API, security, matters, parties, staff, companies, documents, invoicing, leave, dashboard. Assembled from domain modules. |
+| **Backoffice** | The main application: REST API, security, matters, parties, staff, companies, documents, invoicing, leave, news feed, dashboard. Assembled from domain modules. |
 | **psp-sef** | Isolated integration with the government e-invoicing system: accepts invoices from the backoffice, sends them with retries, follows their status, discovers incoming invoices and detects status changes made outside the application. Holds the SEF API keys; nothing else does. |
 | **psp-tasks** | Generic task service. Modules open and close tasks through events; the service knows nothing about leave or invoices. |
 | **psp-audit** | Stores audit events from the event stream; the backoffice reads them for the audit screen. |
-| **psp-realtime** | WebSocket/STOMP gateway that pushes live updates (currently the number of open tasks) to the browser. |
+| **psp-realtime** | WebSocket/STOMP gateway that pushes live updates to the browser: the number of open tasks and signals about news (new posts, comments and reactions). |
 
 The backend reactor is split by **domain** and by **contract vs. implementation**. Every domain has a `lib*` module with DTOs and service interfaces and a `psp-*` module with controllers, entities, repositories and adapters:
 
@@ -151,7 +153,7 @@ flowchart TB
         c3["libparty, libcompany, libstaff"]
         c4["libmatter, libdocument"]
         c5["libfinance, libsef"]
-        c6["libleave, libtasks"]
+        c6["libleave, libfeed, libtasks"]
         c7["libevents, librealtime"]
     end
     subgraph Implementations["Implementation modules: controllers, entities, repositories, adapters"]
@@ -160,7 +162,7 @@ flowchart TB
         i2["psp-party, psp-company, psp-staff"]
         i3["psp-matter, psp-document, psp-alfresco"]
         i4["psp-finance"]
-        i5["psp-leave"]
+        i5["psp-leave, psp-feed"]
         i6["psp-event-publisher"]
     end
     BO["psp-backoffice: executable assembly"] --> Implementations
@@ -221,6 +223,7 @@ flowchart LR
     D -- "psp.events.v1" --> K[["Kafka"]]
     K --> A["psp-audit<br/>stores audit event"]
     K --> T["psp-tasks<br/>opens / closes tasks"]
+    K --> N["psp-realtime<br/>news signals"]
     K -. "failed after retries" .-> DLT[["dead-letter topic"]]
 ```
 
@@ -266,8 +269,63 @@ Details that make it robust:
 
 - Messages are **snapshots, not increments**, so duplicates and replays are harmless; each carries `computedAt`, and the client ignores a snapshot older than the one it shows.
 - The client reconnects with a **fresh ticket** every time (growing delay, immediate retry when the network returns or the tab becomes visible) and drops counts on sign-out or company change.
-- Clients may subscribe only to their own destinations and cannot send messages.
+- Clients may subscribe only to their own destinations and cannot send messages. The only shared destination is the news topic of the company named in the client's own ticket; a client cannot listen to the news of another company.
 - A failure to publish counts never blocks or fails the task flow — the badge simply catches up on the next change or reconnect.
+- The same gateway also carries the news signals described in [News Feed](#news-feed). Unlike task counts, those signals contain no data and no number: they only say that something happened.
+
+### News Feed
+
+News is an internal bulletin board for the company the user has selected: office announcements, events and birthday greetings. It replaces mail threads and chat groups for "the office is closed on Friday" type of messages, and it reuses the infrastructure the platform already has: the outbox, Kafka, the real-time gateway, the file cache and the audit log.
+
+**What it offers**
+
+- **Posts of three kinds.** An announcement, an event (start, optional end, place) and a birthday greeting. Greetings are created only by the system.
+- **Who publishes.** Administrators, HR and partners. Every employee of the company reads, reacts and comments. The author edits a post; the author or an administrator deletes it (soft delete, recorded in the audit log).
+- **Images.** Up to four per post, PNG, JPEG or WebP, at most 5 MB each. The type is checked by the **content of the file** (magic bytes), never by the name or the declared type. Images are stored in the application's file cache and are **deliberately kept out of the document repository**, so the feed cannot become a side door for client documents. Files are deleted after the transaction commits (or immediately if it rolls back).
+- **Reactions and comments.** Four fixed reactions, one per person per post. Comments have one level; the author of a post can switch them off, a comment is edited by its author and removed by its author, the author of the post or an administrator. Comments are rate-limited per account (HTTP 429), counted in the database so the limit holds across several instances.
+- **Pinned and important posts.** At most three posts per company can be pinned. An **important** post pops up as a notification for everyone and stays in a bar on top until each person confirms it.
+- **Unread badge.** The menu shows how many posts were published since the user last opened the news.
+- **Paging.** The feed uses **keyset (cursor) pagination** over publication time and ID, so pages never skip or repeat posts, even when several posts share a timestamp. The browser loads further pages while the user scrolls.
+
+**Everything is scoped to the selected company.** A post of another company behaves as if it did not exist (404), including its images, comments and reactions. Texts are stored as plain text and the client never renders them as HTML (links are recognized by splitting the text into segments).
+
+**Real-time flow.** Publishing a post follows the same outbox pattern as the rest of the platform, and `psp-realtime` reads the event stream with its own consumer group:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Author (browser)
+    participant BO as Backoffice
+    participant K as Kafka
+    participant RT as psp-realtime
+    participant R as Colleague (browser)
+
+    A->>BO: POST /api/v1/feed/posts
+    BO->>BO: save post + FEED_POST_PUBLISHED in one transaction (outbox)
+    BO->>K: event (outbox dispatcher)
+    K->>RT: event (own consumer group)
+    RT-->>R: signal on the company topic (post ID, important flag, no content)
+    R->>BO: GET /api/v1/feed/unread
+    BO-->>R: unread count and number of unconfirmed important posts
+    Note over R: badge updates; an important post also shows a notification
+```
+
+- **Signals carry no content and no count.** The number of unread posts is different for every user (it depends on when they last looked and on who wrote the post), and the gateway knows nothing about that. After a signal the browser asks the backoffice, which computes the number and checks the access rights in one place. The same call runs on sign-in, after a reconnect and when the user leaves the page, so the badge always catches up.
+- **A new post** is sent to the topic of its company (`/topic/feed.{companyId}`). **A comment or a reaction** is sent only to the author of the post (a per-user queue), and never when the author did it themselves. Only the first reaction of a person to a post produces a notification, so changing a reaction does not spam the author.
+- **Which notification appears:** a pop-up for an important post, for a comment on one's own post and for a reaction to it; an ordinary post only raises the badge (or shows a "new posts" button when the user is already on the page).
+
+**Birthdays and privacy.** Birthday greetings are the part designed with personal data in mind:
+
+```mermaid
+flowchart LR
+    P["Employee profile<br/>date of birth + consent<br/>(consent is off by default)"] --> W["Daily worker 05:30<br/>and once at startup"]
+    W -->|"active staff, consent given,<br/>birthday today"| C["one greeting per person,<br/>company and day"]
+    C --> F["News feed + reactions and comments as congratulations"]
+```
+
+- **Consent belongs to the employee.** Only the employee can give or withdraw it, in their own profile; administrators can correct the date of birth but cannot give consent for someone else. Withdrawing it stops further greetings.
+- **Minimal exposure.** The date of birth is returned only to the employee, administrators and HR (everyone else gets `null` from the API, not just a hidden field). The greeting names the person and the day, **never the year or the age**. Audit events record that the date or the consent changed but not the date itself.
+- **Safe to rerun.** A unique index (company, person, day) makes the worker idempotent, so a restart or a second run on the same day creates nothing new; a deleted greeting is not recreated. People born on 29 February are celebrated on 28 February in common years.
 
 ### Electronic Invoicing (SEF) Flow
 
@@ -369,6 +427,11 @@ erDiagram
     PARTY ||--o{ BANK_ACCOUNT : owns
     COMPANY ||--o{ BANK_ACCOUNT : owns
     DOCUMENT_CATEGORY ||--o{ DOCUMENT : classifies
+    COMPANY ||--o{ FEED_POST : "publishes news"
+    STAFF ||--o{ FEED_POST : writes
+    FEED_POST ||--o{ FEED_ATTACHMENT : "images"
+    FEED_POST ||--o{ FEED_COMMENT : "discussed in"
+    FEED_POST ||--o{ FEED_REACTION : "reacted to"
     STAFF ||--o{ LEAVE_REQUEST : submits
     LEAVE_REQUEST ||--|{ LEAVE_REQUEST_DAY : "working days"
     LEAVE_REQUEST ||--|{ LEAVE_REQUEST_APPROVER : "decided by"
@@ -390,6 +453,12 @@ erDiagram
         string number
         string status
         string sef_invoice_id
+    }
+    FEED_POST {
+        uuid id PK
+        string type "ANNOUNCEMENT, EVENT, CELEBRATION"
+        boolean important
+        boolean pinned
     }
     DOCUMENT {
         uuid id PK
@@ -449,18 +518,21 @@ Drafts and immutable issued revisions, five document types (invoice, advance inv
 Database-backed sessions, CSRF protection, role-based method security, company scoping, forced password change for the bootstrap administrator, per-caller service tokens with least privilege, and HMAC-signed short-lived tickets for WebSocket authentication.
 
 **6. Real-time updates without race conditions.**
-Counts are published only after the owning service commits; snapshots with timestamps make duplicates and reordering harmless; the client reconnects with fresh credentials and degrades gracefully when the gateway is down.
+Counts are published only after the owning service commits; snapshots with timestamps make duplicates and reordering harmless; the client reconnects with fresh credentials and degrades gracefully when the gateway is down. News signals reuse the same gateway and ticket, with each client limited to the topic of its own company.
 
 **7. Leave management with concurrency safety.**
 Unanimous and partial approvals, substitutes, cancellation and early return, a configurable work calendar and carry-over of unused days. Double booking is prevented at the database level (partial unique index on active days) together with row locks during balance checks.
 
-**8. Document management on Alfresco.**
+**8. An internal news feed with privacy by design.**
+Posts, images, comments and reactions scoped to the selected company, with cursor pagination and rights computed on the server. Real-time signals carry no content: the gateway only says that something happened and the client asks the backoffice, so access rules live in one place. Images are verified by content and kept out of the document repository; birthday greetings are created by an idempotent worker only with the employee's own consent, and the date of birth is hidden from everyone but the employee, administrators and HR.
+
+**9. Document management on Alfresco.**
 Metadata and categories in PostgreSQL, content in Alfresco under a predictable folder structure created on demand, with categories loaded idempotently from a catalog without overwriting administrator changes.
 
-**9. Modern Angular frontend.**
+**10. Modern Angular frontend.**
 Standalone components and Signals without a global store, a custom PrimeNG design system with accessibility rules (visible focus, labelled controls, status never conveyed by color alone), runtime switching between three languages, global loading and error handling through HTTP interceptors, and lazy-loaded feature routes.
 
-**10. Engineering practice.**
+**11. Engineering practice.**
 Integration tests against real PostgreSQL with Testcontainers, frontend unit tests with Vitest, Flyway-only schema changes, and documentation treated as part of the definition of done: every behavioral, API or configuration change updates the written source of truth (product scope, domain model, architecture, roadmap) in the same change. Larger features start from a written implementation plan.
 
 ---
@@ -477,6 +549,7 @@ Integration tests against real PostgreSQL with Testcontainers, frontend unit tes
 | Document management (Alfresco) | Done; per-user access control in progress |
 | Annual leave and task service | Done |
 | Real-time task badges | Done |
+| News feed (posts, images, comments, reactions, birthday greetings, live notifications) | Done |
 | Audit log and dashboard | Done |
 | E-mail notifications | Planned |
 | In-app chat (per user and per matter) | Planned |
