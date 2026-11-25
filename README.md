@@ -1,6 +1,6 @@
 # PSP — Professional Services Platform
 
-**Practice management for law firms and consulting companies: matters, clients, staff, documents, invoicing with Serbian e-invoicing (SEF), annual leave, an internal news feed and real-time notifications.**
+**Practice management for law firms and consulting companies: matters, clients, staff, documents, invoicing with Serbian e-invoicing (SEF), employee expenses from fiscal receipts, annual leave, an internal news feed and real-time notifications.**
 
 > **Status:** commercial product in active development (started September 2026).
 > This repository contains the public documentation and architecture overview. The frontend and backend source code are kept in private repositories (see [Code Access](#code-access)).
@@ -18,6 +18,7 @@
    - [Real-Time Notifications](#real-time-notifications)
    - [News Feed](#news-feed)
    - [Electronic Invoicing (SEF) Flow](#electronic-invoicing-sef-flow)
+   - [Expenses and Fiscal Receipts](#expenses-and-fiscal-receipts)
    - [Data Model](#data-model)
    - [Lifecycles](#lifecycles)
 4. [Key Technical Features and Solutions](#key-technical-features-and-solutions)
@@ -42,8 +43,9 @@ PSP puts the daily work of a firm into one application built around the **Matter
 - **Work activities** recorded on matters, with activity reports exported to Word and PDF.
 - **Invoicing** — invoices, advance invoices, pro-forma invoices, credit and debit notes, payments and receivables, PDF documents and **direct submission to SEF**, including synchronization of incoming invoices.
 - **Document management** backed by **Alfresco** (organization, staff and matter documents, administrator-defined categories).
+- **Expenses** — an employee records an expense by scanning the QR code of a Serbian fiscal receipt with the phone, by uploading a photo or a PDF of the receipt, or by entering it manually. The receipt data (seller, items, taxes, the receipt text) are fetched from the Tax Administration website. The expense is approved when every chosen approver approves it, and then becomes a billable disbursement on a matter and/or is marked as sent to accounting.
 - **Annual leave** — work calendar, entitlements with carry-over, requests with substitutes and unanimous approval, cancellation and early return, team calendar.
-- **Tasks and real-time badges** — approvals become tasks, and the menu shows how many are waiting, updated live.
+- **Tasks and real-time badges** — approvals (leave, expenses) become tasks, and the menu shows how many are waiting, updated live.
 - **News feed** — an internal bulletin board for the selected company: announcements, events and birthday greetings with images, reactions and comments, an unread badge in the menu and live notifications for important posts. Birthdays are announced only with the employee's own consent.
 - **Audit log** of security and business events, and a **dashboard** with revenue and receivables per currency.
 
@@ -65,10 +67,11 @@ The product is **single-tenant**: each customer gets its own deployment and data
 | Sessions | **Spring Session JDBC** (server-side sessions stored in PostgreSQL) |
 | Documents | **Alfresco Content Services** (REST API) |
 | Documents output | Apache POI (Word reports, Excel import), OpenHTMLtoPDF (invoice PDFs), LibreOffice headless conversion |
-| Integrations | Serbian government e-invoicing **SEF Public API**, **UBL 2.1** XML (invoice, credit note) |
+| Integrations | Serbian government e-invoicing **SEF Public API**, **UBL 2.1** XML (invoice, credit note), the Tax Administration fiscal receipt verification site |
+| Receipt processing | **ZXing** (QR codes from photos), **Apache PDFBox** (PDF receipts rendered to images), **jsoup** (parsing the receipt page) |
 | API | REST under `/api/v1`, **RFC 9457 Problem Details**, Bean Validation, **OpenAPI / Swagger UI** (springdoc) |
 | Testing | JUnit 5, Mockito, Spring Boot Test, **Testcontainers** (PostgreSQL) |
-| Tooling | Lombok, Docker (Kafka, Alfresco), Git |
+| Tooling | Lombok, Docker and Docker Compose (Kafka, Alfresco, and every service with the local profile behind one script), Git |
 
 ### Frontend
 
@@ -78,6 +81,7 @@ The product is **single-tenant**: each customer gets its own deployment and data
 | UI | **PrimeNG 22** with a custom design system (design tokens, Inter typography) |
 | Internationalization | **Transloco** runtime i18n — Serbian (Latin), English, Russian |
 | Real time | `@stomp/stompjs` |
+| Camera QR scanning | Native `BarcodeDetector` where it supports QR codes, otherwise the `barcode-detector` polyfill over **`zxing-wasm`** — in a **Web Worker**, with the WebAssembly file served by the application and cached by the service worker |
 | State | Signals and services (no NgRx) |
 | Testing | **Vitest** with the Angular unit-test builder |
 | Tooling | Angular CLI, Prettier, dev-server proxy for the API and WebSocket |
@@ -92,12 +96,13 @@ Each service owns its own PostgreSQL database and migrations:
 | `psp_sef` | SEF service | Durable SEF submissions, synchronization jobs and status changes observed on SEF |
 | `psp_tasks` | Task service | Tasks opened and closed by events |
 | `psp_audit` | Audit service | Audit events |
+| `psp_receipts` | Receipt service | Fiscal receipt lookup jobs and their full history |
 
 ---
 
 ## System Architecture
 
-PSP is a **modular monolith** (the backoffice) surrounded by a few **independent services** where a separate lifecycle, database or availability profile is justified: the government integration, the task service, the audit log and the real-time gateway.
+PSP is a **modular monolith** (the backoffice) surrounded by a few **independent services** where a separate lifecycle, database or availability profile is justified: the government integration, the fiscal receipt processing, the task service, the audit log and the real-time gateway.
 
 ```mermaid
 flowchart LR
@@ -129,6 +134,10 @@ flowchart LR
     SEFS --> SEFDB[("PostgreSQL<br/>submissions, sync jobs")]
     SEFS -- "SEF Public API" --> GOV["Government e-invoicing system (SEF)"]
     SEFS -- "status, failures, incoming invoices" --> BO
+    BO -- "receipt lookup + service token" --> RCP["psp-receipts"]
+    RCP --> RCPDB[("PostgreSQL<br/>receipt lookup jobs")]
+    RCP -- "verification page" --> PURS["Tax Administration<br/>fiscal receipt site"]
+    RCP -- "image download, results" --> BO
     RT -- "current counts on connect" --> TSK
 ```
 
@@ -138,6 +147,7 @@ flowchart LR
 | --- | --- |
 | **Backoffice** | The main application: REST API, security, matters, parties, staff, companies, documents, invoicing, leave, news feed, dashboard. Assembled from domain modules. |
 | **psp-sef** | Isolated integration with the government e-invoicing system: accepts invoices from the backoffice, sends them with retries, follows their status, discovers incoming invoices and detects status changes made outside the application. Holds the SEF API keys; nothing else does. |
+| **psp-receipts** | Fiscal receipt processing: reads the QR code from an uploaded photo or PDF, fetches and parses the receipt from the Tax Administration website, and keeps retrying receipts that are not published yet. Knows nothing about expenses; the expense ID is only a client reference. |
 | **psp-tasks** | Generic task service. Modules open and close tasks through events; the service knows nothing about leave or invoices. |
 | **psp-audit** | Stores audit events from the event stream; the backoffice reads them for the audit screen. |
 | **psp-realtime** | WebSocket/STOMP gateway that pushes live updates to the browser: the number of open tasks and signals about news (new posts, comments and reactions). |
@@ -153,6 +163,7 @@ flowchart TB
         c3["libparty, libcompany, libstaff"]
         c4["libmatter, libdocument"]
         c5["libfinance, libsef"]
+        c8["libexpense, libreceipts"]
         c6["libleave, libfeed, libtasks"]
         c7["libevents, librealtime"]
     end
@@ -162,7 +173,7 @@ flowchart TB
         i2["psp-party, psp-company, psp-staff"]
         i3["psp-matter, psp-document, psp-alfresco"]
         i4["psp-finance"]
-        i5["psp-leave, psp-feed"]
+        i5["psp-leave, psp-feed, psp-expense"]
         i6["psp-event-publisher"]
     end
     BO["psp-backoffice: executable assembly"] --> Implementations
@@ -235,7 +246,7 @@ Consumers are built for **at-least-once** delivery:
 
 ### Real-Time Notifications
 
-The menu shows badges with the number of tasks waiting for the user (for example leave approvals). The design avoids a classic race: if the real-time gateway read the same events as the task service, it could announce a task before the task service had stored it. Instead, the **task service publishes a snapshot of the counts after its own transaction commits**, and the gateway only forwards it.
+The menu shows badges with the number of tasks waiting for the user (for example leave and expense approvals). The design avoids a classic race: if the real-time gateway read the same events as the task service, it could announce a task before the task service had stored it. Instead, the **task service publishes a snapshot of the counts after its own transaction commits**, and the gateway only forwards it.
 
 The WebSocket does not use the session cookie. The browser asks the backoffice for a **short-lived HMAC-signed ticket** (60 seconds, bound to the user and the selected company) and presents it in the STOMP `CONNECT` frame. The gateway verifies the signature locally — it needs neither the session store nor the backoffice database.
 
@@ -396,6 +407,82 @@ flowchart LR
 - **The backoffice stays the authority on invoice state.** It applies a change as a new invoice revision that names who made it (the counterparty or the company's own portal user), drops changes older than the last one applied, answers `409` while its own action for the same status is still pending (psp-sef retries with backoff), and treats an already reached status as a no-op.
 - **Consistent reporting.** An incoming invoice reversed by the seller is no longer counted as an expense on the dashboard.
 
+### Expenses and Fiscal Receipts
+
+Every retail receipt in Serbia is a **fiscal receipt** with a QR code. The code holds a link to the Tax Administration verification page (`suf.purs.gov.rs`), which shows the seller, the items, the taxes and the receipt text. There is no official API, so PSP reads that public page. The expense workflow lives in the backoffice (`psp-expense`); everything that touches receipts runs in the separate **psp-receipts** service, so a change of the government page or a slow site never affects the rest of the application.
+
+**What it offers**
+
+- **Three ways in.** Scan the QR code with the phone camera (read in the browser, only the link goes to the server), upload a photo or a PDF of the receipt (the QR code is read on the server), or enter the expense manually, also in a foreign currency.
+- **Data without typing.** Seller and tax ID, shop, items, tax rates, payment method and the full receipt text are filled in from the receipt; the seller is linked to (or created as) a party.
+- **Checks before the network.** The receipt number, amount, time and type are encoded in the link itself, so a **duplicate receipt** (unique per company) and a receipt that is not a sale (refund, copy, training, advance) are refused before the site is ever called.
+- **Approval by everyone chosen.** The employee picks one or more approvers (partners, administrators, finance). One rejection rejects the expense; it can be corrected and sent again as a new voting round, with earlier decisions kept as history. Approvals reuse the generic task service, so they appear in the menu badge in real time.
+- **After approval.** The expense goes to a matter as a billable disbursement (the gross amount converted to the matter currency, VAT status chosen by the user, through the same service and rights as a manual entry) and/or is marked as sent to accounting.
+- **One receipt file per expense** (PNG, JPEG, WebP or PDF, checked by content, at most 10 MB) stored in Alfresco; a PDF is previewed in the page.
+
+**Asynchronous processing.** Only the first request is synchronous; the expense then shows "fetching" and the user refreshes the page when they want (the page never refreshes by itself):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Employee (phone)
+    participant BO as Backoffice
+    participant R as psp-receipts
+    participant P as Tax Administration site
+
+    alt camera scan
+        U->>U: read the QR code in a Web Worker
+        U->>BO: POST /api/v1/expenses/from-link
+    else photo or PDF
+        U->>BO: POST /api/v1/expenses/from-image
+        BO->>BO: store the file in Alfresco
+    end
+    BO->>R: lookup (expense ID, link or attachment ID) + service token
+    R-->>BO: 202, job stored
+    BO-->>U: expense FETCHING
+    opt photo or PDF
+        R->>BO: GET file content (service token)
+        R->>R: read the QR code, parse the link offline
+        R->>BO: DECODED: receipt number, amount, time
+        BO->>BO: duplicate and receipt type check
+        BO-->>R: 204 continue, or 410 not needed
+    end
+    R->>P: verification page + item specification
+    R->>BO: DONE: seller, items, taxes, receipt text
+    BO->>BO: expense → DRAFT, ready for approval
+```
+
+**One worker per step.** A lookup job moves through five states, and every transition has its own worker and its own retry schedule, the same pattern as the SEF submissions:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> NEW: request accepted
+    NEW --> READ_IMAGE: photo or PDF
+    NEW --> FETCH_RECEIPT: link
+    READ_IMAGE --> NOTIFY: QR read (DECODED) or final outcome
+    FETCH_RECEIPT --> NOTIFY: found, invalid, or not published after 5 days
+    NOTIFY --> FETCH_RECEIPT: backoffice answers 204 after DECODED
+    NOTIFY --> END: result delivered
+    END --> [*]
+    note right of FETCH_RECEIPT
+        Not published yet: retried after
+        5 min, 30 min, 2 h, 6 h, then every 12 h
+    end note
+```
+
+- **Atomic claims with recovery.** A worker claims a job with a conditional update; a claim abandoned by a stopped worker is taken again after 5 minutes. A step either moves the job forward or keeps it in place with the next attempt time and the reason.
+- **Retries that match the failure.** The file is downloaded again for up to a day, the site is retried for up to five days (receipts are often published hours later), and the result is delivered with exponential backoff until the backoffice confirms. Only transient failures are retried; a final answer (no QR code, not a fiscal receipt, not a sale) ends the job, and the expense becomes a draft for manual entry.
+- **History is kept.** Finished jobs are never deleted, so every lookup can be traced: attempts, last error, outcome and the delivered result.
+- **Narrow trust.** The service accepts only `https://suf.purs.gov.rs/v/?vl=…`, follows no redirects (a planted QR code cannot make it call another address), throttles its requests to the site, never stores the image and never talks to Alfresco — it downloads the file from the backoffice with its own token, which grants only the two internal endpoints it needs.
+
+**Reading QR codes from real photos.** A fiscal QR code is large (version 20 or more, about 100×100 modules) with the **lowest error correction level (about 7%)**, while receipts are thermal paper that crumples and fades. The server reader was tuned on real receipts instead of synthetic images:
+
+- Every image is read as grayscale with a sequence of variants from the cheapest: the image at a working size, **background flattening** (subtracting the local average so that shadows, folds and faded areas do not break thresholding), full resolution, a center crop, and **upscaling** of small images — photos sent through messaging apps arrive at about 900×1600 pixels with fewer than four pixels per module.
+- **PDF receipts** (for example e-mailed receipts) are rendered page by page at 300 DPI with a pixel limit, buffered in a temporary file, and read at full resolution first.
+- Some cash registers put the link into the QR code **without URL encoding**; the link reader accepts both forms and stores one canonical encoded link, so the call to the site always carries the exact value.
+- ZXing (Java), zxing-cpp, BoofCV, ZBar and OpenCV's WeChat detector were compared on the same receipts, including combinations with the preprocessing above. None read a receipt that the tuned ZXing pipeline missed, so no native dependency was added; badly crumpled receipts are left to the live camera scan, which tries many frames per second.
+
 ### Data Model
 
 A simplified view of the core business schema (technical columns such as timestamps and optimistic-lock versions are omitted):
@@ -436,6 +523,14 @@ erDiagram
     LEAVE_REQUEST ||--|{ LEAVE_REQUEST_DAY : "working days"
     LEAVE_REQUEST ||--|{ LEAVE_REQUEST_APPROVER : "decided by"
     STAFF ||--o{ LEAVE_ENTITLEMENT : "days per year"
+    COMPANY ||--o{ EXPENSE : owns
+    STAFF ||--o{ EXPENSE : submits
+    EXPENSE ||--o{ EXPENSE_ITEM : "receipt items"
+    EXPENSE ||--o{ EXPENSE_TAX : "tax rates"
+    EXPENSE ||--o{ EXPENSE_APPROVER : "decided by, per round"
+    EXPENSE ||--o| EXPENSE_ATTACHMENT : "photo or PDF"
+    EXPENSE |o--o| MATTER_ACTIVITY : "becomes disbursement"
+    PARTY |o--o{ EXPENSE : "seller"
 
     MATTER {
         uuid id PK
@@ -453,6 +548,15 @@ erDiagram
         string number
         string status
         string sef_invoice_id
+    }
+    EXPENSE {
+        uuid id PK
+        string status
+        string source "QR_SCAN, IMAGE, MANUAL"
+        string receipt_number UK "per company"
+        decimal total_amount
+        string currency_code
+        int approval_round
     }
     FEED_POST {
         uuid id PK
@@ -498,6 +602,21 @@ stateDiagram-v2
     PARTIALLY_APPROVED --> CANCELLED: unanimous cancellation before start
 ```
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> FETCHING: link, photo or PDF
+    [*] --> DRAFT: manual entry
+    FETCHING --> DRAFT: receipt data arrived, or manual entry needed
+    DRAFT --> PENDING_APPROVAL: submit to the chosen approvers
+    PENDING_APPROVAL --> DRAFT: withdrawn
+    PENDING_APPROVAL --> APPROVED: everyone approved
+    PENDING_APPROVAL --> REJECTED: anyone rejected
+    REJECTED --> DRAFT: corrected, new round
+    DRAFT --> [*]: deleted together with its file
+    APPROVED --> APPROVED: to a matter and/or to accounting
+```
+
 ---
 
 ## Key Technical Features and Solutions
@@ -506,7 +625,7 @@ stateDiagram-v2
 Thirty-plus Maven modules split by domain and by contract vs. implementation keep the code navigable and make future extraction of a service a packaging decision instead of a rewrite. Services were separated only where it pays off: the government integration (own credentials, retries, database), tasks, audit and the WebSocket gateway.
 
 **2. Reliable messaging with a transactional outbox.**
-Business changes and their events are committed atomically; consumers are idempotent and tolerate redelivery and out-of-order events. A generic task service is driven entirely by events, so new workflows (for example invoice approvals) can reuse it without code changes in the service.
+Business changes and their events are committed atomically; consumers are idempotent and tolerate redelivery and out-of-order events. A generic task service is driven entirely by events, so new workflows reuse it without code changes in the service — expense approvals were added this way, with no change to the task service or the real-time gateway.
 
 **3. Resilient government e-invoicing integration.**
 A durable submission state machine with atomic claims, exponential backoff, recovery of abandoned claims, a stable idempotency key per invoice and separate workers for dispatch, status tracking, document download and failure callbacks. Incoming invoices and invoices created directly on SEF are discovered and imported, including UBL parsing and partner matching. Status changes made outside the application arrive through SEF notifications with a daily change list as a fallback, are deduplicated per SEF event and reconciled with the application's own pending actions.
@@ -526,14 +645,17 @@ Unanimous and partial approvals, substitutes, cancellation and early return, a c
 **8. An internal news feed with privacy by design.**
 Posts, images, comments and reactions scoped to the selected company, with cursor pagination and rights computed on the server. Real-time signals carry no content: the gateway only says that something happened and the client asks the backoffice, so access rules live in one place. Images are verified by content and kept out of the document repository; birthday greetings are created by an idempotent worker only with the employee's own consent, and the date of birth is hidden from everyone but the employee, administrators and HR.
 
-**9. Document management on Alfresco.**
+**9. Expenses from fiscal receipts.**
+A separate receipt service with a durable five-state job, one worker and one retry schedule per step, and atomic claims; checks of duplicates and receipt type from the link itself before any network call; a QR reading pipeline tuned on real crumpled and compressed receipt photos and PDF receipts; and approval rounds that reuse the generic task service and real-time badges without changing them.
+
+**10. Document management on Alfresco.**
 Metadata and categories in PostgreSQL, content in Alfresco under a predictable folder structure created on demand, with categories loaded idempotently from a catalog without overwriting administrator changes.
 
-**10. Modern Angular frontend.**
-Standalone components and Signals without a global store, a custom PrimeNG design system with accessibility rules (visible focus, labelled controls, status never conveyed by color alone), runtime switching between three languages, global loading and error handling through HTTP interceptors, and lazy-loaded feature routes.
+**11. Modern Angular frontend.**
+Standalone components and Signals without a global store, a custom PrimeNG design system with accessibility rules (visible focus, labelled controls, status never conveyed by color alone), runtime switching between three languages, global loading and error handling through HTTP interceptors, and lazy-loaded feature routes. Camera QR scanning runs in a Web Worker so the interface stays responsive on phones.
 
-**11. Engineering practice.**
-Integration tests against real PostgreSQL with Testcontainers, frontend unit tests with Vitest, Flyway-only schema changes, and documentation treated as part of the definition of done: every behavioral, API or configuration change updates the written source of truth (product scope, domain model, architecture, roadmap) in the same change. Larger features start from a written implementation plan.
+**12. Engineering practice.**
+Integration tests against real PostgreSQL with Testcontainers, frontend unit tests with Vitest, Flyway-only schema changes, the whole system runnable locally with Docker Compose, and documentation treated as part of the definition of done: every behavioral, API or configuration change updates the written source of truth (product scope, domain model, architecture, roadmap) in the same change. Larger features start from a written implementation plan.
 
 ---
 
@@ -550,6 +672,7 @@ Integration tests against real PostgreSQL with Testcontainers, frontend unit tes
 | Annual leave and task service | Done |
 | Real-time task badges | Done |
 | News feed (posts, images, comments, reactions, birthday greetings, live notifications) | Done |
+| Expenses from fiscal receipts (camera scan, photo and PDF upload, approval, matter disbursement) | Done; field testing with phones in progress |
 | Audit log and dashboard | Done |
 | E-mail notifications | Planned |
 | In-app chat (per user and per matter) | Planned |
