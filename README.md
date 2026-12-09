@@ -19,6 +19,7 @@
    - [News Feed](#news-feed)
    - [Electronic Invoicing (SEF) Flow](#electronic-invoicing-sef-flow)
    - [Expenses and Fiscal Receipts](#expenses-and-fiscal-receipts)
+   - [Documents and Access Control in Alfresco](#documents-and-access-control-in-alfresco)
    - [Data Model](#data-model)
    - [Lifecycles](#lifecycles)
 4. [Key Technical Features and Solutions](#key-technical-features-and-solutions)
@@ -42,7 +43,7 @@ PSP puts the daily work of a firm into one application built around the **Matter
 - **Staff and user accounts** with roles (administrator, partner, staff, finance, HR) and access to one or more legal entities (companies) of the same organization.
 - **Work activities** recorded on matters, with activity reports exported to Word and PDF.
 - **Invoicing** — invoices, advance invoices, pro-forma invoices, credit and debit notes, payments and receivables, PDF documents and **direct submission to SEF**, including synchronization of incoming invoices.
-- **Document management** backed by **Alfresco** (organization, staff and matter documents, administrator-defined categories).
+- **Document management** backed by **Alfresco** (organization, staff and matter documents, administrator-defined categories), where every user reads, writes and searches under their own identity, so Alfresco itself enforces the same access rules as PSP. **Full-text search** across all documents the user may see, with highlighted excerpts and a link to the matter, staff file, expense or invoice the file belongs to.
 - **Expenses** — an employee records an expense by scanning the QR code of a Serbian fiscal receipt with the phone, by uploading a photo or a PDF of the receipt, or by entering it manually. The receipt data (seller, items, taxes, the receipt text) are fetched from the Tax Administration website. The expense is approved when every chosen approver approves it, and then becomes a billable disbursement on a matter and/or is marked as sent to accounting.
 - **Annual leave** — work calendar, entitlements with carry-over, requests with substitutes and unanimous approval, cancellation and early return, team calendar.
 - **Tasks and real-time badges** — approvals (leave, expenses) become tasks, and the menu shows how many are waiting, updated live.
@@ -97,12 +98,13 @@ Each service owns its own PostgreSQL database and migrations:
 | `psp_tasks` | Task service | Tasks opened and closed by events |
 | `psp_audit` | Audit service | Audit events |
 | `psp_receipts` | Receipt service | Fiscal receipt lookup jobs and their full history |
+| `psp_alfresco` | Alfresco service | File storage and access synchronization requests, the group memberships it has applied |
 
 ---
 
 ## System Architecture
 
-PSP is a **modular monolith** (the backoffice) surrounded by a few **independent services** where a separate lifecycle, database or availability profile is justified: the government integration, the fiscal receipt processing, the task service, the audit log and the real-time gateway.
+PSP is a **modular monolith** (the backoffice) surrounded by a few **independent services** where a separate lifecycle, database or availability profile is justified: the government integration, the fiscal receipt processing, the document repository, the task service, the audit log and the real-time gateway.
 
 ```mermaid
 flowchart LR
@@ -118,8 +120,12 @@ flowchart LR
     RP --> RT["psp-realtime<br/>WebSocket gateway"]
 
     BO --> BODB[("PostgreSQL<br/>business data, sessions, outbox")]
-    BO --> ALF["Alfresco<br/>document content"]
     BO -- "outbox events" --> K[["Kafka"]]
+    K -- "file and access events" --> PALF["psp-alfresco"]
+    BO -- "read, search, invoice files + service token" --> PALF
+    PALF --> PALFDB[("PostgreSQL<br/>file and sync requests")]
+    PALF -- "REST, as the signed-in user" --> ALF["Alfresco<br/>document content"]
+    PALF -- "file content, access state" --> BO
 
     K --> AUD["psp-audit"]
     AUD --> AUDDB[("PostgreSQL<br/>audit")]
@@ -147,6 +153,7 @@ flowchart LR
 | --- | --- |
 | **Backoffice** | The main application: REST API, security, matters, parties, staff, companies, documents, invoicing, leave, news feed, dashboard. Assembled from domain modules. |
 | **psp-sef** | Isolated integration with the government e-invoicing system: accepts invoices from the backoffice, sends them with retries, follows their status, discovers incoming invoices and detects status changes made outside the application. Holds the SEF API keys; nothing else does. |
+| **psp-alfresco** | The only client of Alfresco: stores and deletes files from events, serves reading, search and invoice files to the backoffice, acts in Alfresco as the signed-in user, and keeps Alfresco users, groups, memberships and folder permissions in line with PSP. Holds the Alfresco credentials; the backoffice has none. |
 | **psp-receipts** | Fiscal receipt processing: reads the QR code from an uploaded photo or PDF, fetches and parses the receipt from the Tax Administration website, and keeps retrying receipts that are not published yet. Knows nothing about expenses; the expense ID is only a client reference. |
 | **psp-tasks** | Generic task service. Modules open and close tasks through events; the service knows nothing about leave or invoices. |
 | **psp-audit** | Stores audit events from the event stream; the backoffice reads them for the audit screen. |
@@ -235,6 +242,7 @@ flowchart LR
     K --> A["psp-audit<br/>stores audit event"]
     K --> T["psp-tasks<br/>opens / closes tasks"]
     K --> N["psp-realtime<br/>news signals"]
+    K --> AL["psp-alfresco<br/>stores files, syncs access"]
     K -. "failed after retries" .-> DLT[["dead-letter topic"]]
 ```
 
@@ -435,7 +443,7 @@ sequenceDiagram
         U->>BO: POST /api/v1/expenses/from-link
     else photo or PDF
         U->>BO: POST /api/v1/expenses/from-image
-        BO->>BO: store the file in Alfresco
+        BO->>BO: request storage in Alfresco (psp-alfresco)
     end
     BO->>R: lookup (expense ID, link or attachment ID) + service token
     R-->>BO: 202, job stored
@@ -482,6 +490,93 @@ stateDiagram-v2
 - **PDF receipts** (for example e-mailed receipts) are rendered page by page at 300 DPI with a pixel limit, buffered in a temporary file, and read at full resolution first.
 - Some cash registers put the link into the QR code **without URL encoding**; the link reader accepts both forms and stores one canonical encoded link, so the call to the site always carries the exact value.
 - ZXing (Java), zxing-cpp, BoofCV, ZBar and OpenCV's WeChat detector were compared on the same receipts, including combinations with the preprocessing above. None read a receipt that the tuned ZXing pipeline missed, so no native dependency was added; badly crumpled receipts are left to the live camera scan, which tries many frames per second.
+
+### Documents and Access Control in Alfresco
+
+Alfresco holds the content of company, staff and matter documents, expense receipts and invoice PDFs. The rule is simple: **a user can open, search or change only the files PSP lets them see**, and this is enforced by **Alfresco itself**, not only by the backoffice. A known file ID, a search query or a direct call therefore cannot reach a file of another company, matter or employee. All traffic to Alfresco goes through the separate **psp-alfresco** service; the backoffice has no Alfresco credentials.
+
+**What it offers**
+
+- **One identity.** The Alfresco user ID is the PSP account ID. Users are created, updated and disabled from PSP, have no Alfresco password and never sign in to Alfresco directly.
+- **Rights follow PSP.** Access comes from the matter team, the company roles (administrator, partner, finance), the owner of a staff file and the submitter and approvers of an expense. Leaving a team or losing a role removes access as soon as the change is synchronized, usually within seconds.
+- **The author has no special rights.** A system account becomes the owner of every file right after it is stored, so an employee who leaves a matter no longer sees the files they uploaded there.
+- **Full-text search for everyone.** Search runs under the user's identity, so each user finds only what they may open and the number of matches is correct.
+
+**Who sees what.** Permissions are set on folders when the folder is created, before its first file, and files inherit them. `Documents` does not inherit Alfresco's default "everyone can read" entry.
+
+```text
+Documents                              super administrators
+└── companies/{companyId}/
+    ├── company/{category}/            company administrators, partners, finance
+    ├── staff/                         company administrators
+    │   └── {staffId}/{category}/      + the employee
+    ├── matters/                       company administrators, partners, finance
+    │   └── {matterId}/{category}/     + the matter team
+    ├── expenses/                      company administrators, finance
+    │   └── {expenseId}/               + submitter and approvers
+    └── invoices/{invoice}/            company administrators, partners, finance
+```
+
+Every entry uses one custom role, **PspCollaborator**: Alfresco's Collaborator plus deleting files. The built-in Coordinator role was rejected because it also lets a user change permissions on the folder.
+
+**Acting as the user.** The backoffice checks its own rules first and then passes the account ID to psp-alfresco, which calls Alfresco with external authentication instead of a password:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant BO as Backoffice
+    participant AS as psp-alfresco
+    participant A as Alfresco
+
+    U->>BO: open or search a document (session)
+    BO->>BO: PSP rights check
+    BO->>AS: request + service token + account ID
+    AS->>AS: trust the account ID only with the backoffice token
+    AS->>A: REST call, X-Alfresco-Remote-User: account ID
+    alt the account may read the file
+        A-->>AS: content or search results
+        AS-->>BO: stream / results
+        BO-->>U: file or results
+    else no permission, or the account is disabled
+        A-->>AS: 403 / 401
+        AS-->>BO: 403
+        BO-->>U: 403
+    end
+```
+
+- **Narrow trust in the header.** Alfresco accepts the remote user header only for an existing account ID (a UUID pattern, no automatic user creation), so the header cannot become `admin` or an unknown user. Because the header is still trusted for every existing account, Alfresco must be reachable only from psp-alfresco, and any entry proxy must remove the header from outside requests.
+- **The technical account does only administration:** users, groups, memberships, folders, permissions and the file owner. It also stores invoices sent through SEF, which have no user behind them.
+
+**Storing and deleting files.** Document and expense uploads are asynchronous, the same pattern as the SEF submissions and the receipt jobs (invoice files stay synchronous, because issuing an invoice records their IDs in the revision). The backoffice keeps the file and publishes an event in the same transaction; psp-alfresco stores a durable request, remembers the author from the event and moves it through one worker per step:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> FETCH: file event accepted
+    FETCH --> UPLOAD: content copied from the backoffice
+    UPLOAD --> NOTIFY: folders and permissions ensured, file written as the author, owner set to the system
+    NOTIFY --> END: backoffice records the file ID
+    NOTIFY --> DELETE: owner deleted meanwhile
+    [*] --> DELETE: delete event
+    DELETE --> END: deleted as the user who asked
+    END --> [*]
+```
+
+Each step retries with exponential backoff, a final refusal is marked `FAILED` with the reason, and until a file is stored the page shows it as pending without a download link.
+
+**Keeping access in sync.** Events about accounts, roles, staff, companies, matter teams and expenses are only **triggers**. For each one psp-alfresco stores a durable "reconcile X" request, reads the expected state from an internal backoffice API and applies only the difference in Alfresco, so event order and missing details do not matter.
+
+- **One request per target.** A waiting request absorbs new triggers for the same target, and the same target is never reconciled in parallel. A nightly run compares the whole PSP state with Alfresco, and finished requests are removed after 30 days.
+- **Groups only where they are used.** A group is created together with the first folder that needs it and is reconciled immediately; a target without folders is skipped. Without this, replaying old events created thousands of empty groups for matters and expenses that never had a file.
+- **Removal that does not wait for Alfresco.** Measured locally, Alfresco's "members of a group" listing lags about **30 seconds** behind changes, while "groups of a user" is immediate. A role removed half a minute after it was granted was therefore not seen and stayed in place. The service now remembers every membership it applies and removes members found in either its own record or Alfresco's listing.
+
+**Content search.**
+
+- **Only real documents.** The query is limited to non-empty PDF, Word, Excel and PowerPoint files.
+- **Highlighted excerpts without HTML.** Alfresco marks the matched words with private-use characters instead of HTML tags; the backoffice turns the excerpt into plain text parts and the client renders the matches with `<mark>`. Text from a document is never interpreted as HTML, so a document cannot inject markup into the page.
+- **Results that make sense to people.** One SQL query by file ID adds what Alfresco does not know: the original file name, the category, who uploaded it and when, and what it belongs to — matter, staff file, company, expense or invoice — with a link only when the user may open that page.
+- **Search as you type.** The query runs 300 ms after the last keystroke, from two characters, and a new query cancels the previous request.
 
 ### Data Model
 
@@ -648,11 +743,11 @@ Posts, images, comments and reactions scoped to the selected company, with curso
 **9. Expenses from fiscal receipts.**
 A separate receipt service with a durable five-state job, one worker and one retry schedule per step, and atomic claims; checks of duplicates and receipt type from the link itself before any network call; a QR reading pipeline tuned on real crumpled and compressed receipt photos and PDF receipts; and approval rounds that reuse the generic task service and real-time badges without changing them.
 
-**10. Document management on Alfresco.**
-Metadata and categories in PostgreSQL, content in Alfresco under a predictable folder structure created on demand, with categories loaded idempotently from a catalog without overwriting administrator changes.
+**10. Document management on Alfresco with per-user access.**
+Metadata and categories in PostgreSQL, content in Alfresco under a predictable folder structure created on demand. A separate service is the only Alfresco client: it stores files asynchronously from events, acts in Alfresco as the signed-in user so that Alfresco enforces the PSP rules even for a known file ID, and reconciles users, groups and folder permissions from durable requests with retries and a nightly full check. Full-text search runs under the user's identity, returns highlighted excerpts without trusting HTML from the repository, and is enriched from the business database with the real file name and the matter, staff file, expense or invoice it belongs to.
 
 **11. Modern Angular frontend.**
-Standalone components and Signals without a global store, a custom PrimeNG design system with accessibility rules (visible focus, labelled controls, status never conveyed by color alone), runtime switching between three languages, global loading and error handling through HTTP interceptors, and lazy-loaded feature routes. Camera QR scanning runs in a Web Worker so the interface stays responsive on phones.
+Standalone components and Signals without a global store, search as you type on every list (debounced, with stale requests cancelled), a custom PrimeNG design system with accessibility rules (visible focus, labelled controls, status never conveyed by color alone), runtime switching between three languages, global loading and error handling through HTTP interceptors, and lazy-loaded feature routes. Camera QR scanning runs in a Web Worker so the interface stays responsive on phones.
 
 **12. Engineering practice.**
 Integration tests against real PostgreSQL with Testcontainers, frontend unit tests with Vitest, Flyway-only schema changes, the whole system runnable locally with Docker Compose, and documentation treated as part of the definition of done: every behavioral, API or configuration change updates the written source of truth (product scope, domain model, architecture, roadmap) in the same change. Larger features start from a written implementation plan.
@@ -668,7 +763,7 @@ Integration tests against real PostgreSQL with Testcontainers, frontend unit tes
 | Matters, participants, teams, rates, sub-matters | Done |
 | Activities and activity reports (Word, PDF) | Done |
 | Invoicing and SEF integration | Done; additional document types and SEF notifications being verified on the SEF test environment |
-| Document management (Alfresco) | Done; per-user access control in progress |
+| Document management (Alfresco), per-user access control and full-text search | Done |
 | Annual leave and task service | Done |
 | Real-time task badges | Done |
 | News feed (posts, images, comments, reactions, birthday greetings, live notifications) | Done |
