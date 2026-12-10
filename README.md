@@ -17,6 +17,7 @@
    - [Event-Driven Communication](#event-driven-communication)
    - [Real-Time Notifications](#real-time-notifications)
    - [News Feed](#news-feed)
+   - [Chat](#chat)
    - [Electronic Invoicing (SEF) Flow](#electronic-invoicing-sef-flow)
    - [Expenses and Fiscal Receipts](#expenses-and-fiscal-receipts)
    - [Documents and Access Control in Alfresco](#documents-and-access-control-in-alfresco)
@@ -157,7 +158,7 @@ flowchart LR
 | **psp-receipts** | Fiscal receipt processing: reads the QR code from an uploaded photo or PDF, fetches and parses the receipt from the Tax Administration website, and keeps retrying receipts that are not published yet. Knows nothing about expenses; the expense ID is only a client reference. |
 | **psp-tasks** | Generic task service. Modules open and close tasks through events; the service knows nothing about leave or invoices. |
 | **psp-audit** | Stores audit events from the event stream; the backoffice reads them for the audit screen. |
-| **psp-realtime** | WebSocket/STOMP gateway that pushes live updates to the browser: the number of open tasks and signals about news (new posts, comments and reactions). |
+| **psp-realtime** | WebSocket/STOMP gateway that pushes live updates to the browser (the number of open tasks, signals about news) and the home of the chat: conversations, members, messages and attachment records in its own database. |
 
 The backend reactor is split by **domain** and by **contract vs. implementation**. Every domain has a `lib*` module with DTOs and service interfaces and a `psp-*` module with controllers, entities, repositories and adapters:
 
@@ -288,7 +289,7 @@ Details that make it robust:
 
 - Messages are **snapshots, not increments**, so duplicates and replays are harmless; each carries `computedAt`, and the client ignores a snapshot older than the one it shows.
 - The client reconnects with a **fresh ticket** every time (growing delay, immediate retry when the network returns or the tab becomes visible) and drops counts on sign-out or company change.
-- Clients may subscribe only to their own destinations and cannot send messages. The only shared destination is the news topic of the company named in the client's own ticket; a client cannot listen to the news of another company.
+- Clients may subscribe only to their own destinations, and the only message they may send is the chat typing signal. The only shared destinations are the news and presence topics of the company named in the client's own ticket; a client cannot listen to another company.
 - A failure to publish counts never blocks or fails the task flow — the badge simply catches up on the next change or reconnect.
 - The same gateway also carries the news signals described in [News Feed](#news-feed). Unlike task counts, those signals contain no data and no number: they only say that something happened.
 
@@ -345,6 +346,34 @@ flowchart LR
 - **Consent belongs to the employee.** Only the employee can give or withdraw it, in their own profile; administrators can correct the date of birth but cannot give consent for someone else. Withdrawing it stops further greetings.
 - **Minimal exposure.** The date of birth is returned only to the employee, administrators and HR (everyone else gets `null` from the API, not just a hidden field). The greeting names the person and the day, **never the year or the age**. Audit events record that the date or the consent changed but not the date itself.
 - **Safe to rerun.** A unique index (company, person, day) makes the worker idempotent, so a restart or a second run on the same day creates nothing new; a deleted greeting is not recreated. People born on 29 February are celebrated on 28 February in common years.
+
+### Chat
+
+The chat replaces mail threads and outside messengers for day-to-day work between colleagues: direct conversations, groups, and one **channel per matter** whose members are always the matter team. Clients have no accounts, so the chat is internal only.
+
+**Who does what.** The browser talks only to the backoffice, as for everything else. The backoffice checks that the people involved are active colleagues in the selected company, adds names and photos, and forwards the command to `psp-realtime` over an internal API protected by a service token. `psp-realtime` owns the chat data in its own PostgreSQL database and, after each commit, pushes the change to the members' private WebSocket queues. Sending is a REST call (idempotent by a client message ID), so a retry after a network error never duplicates a message.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Browser (sender)
+    participant BO as Backoffice
+    participant RT as psp-realtime
+    participant B as Browser (member)
+
+    A->>BO: POST /api/v1/chat/conversations/{id}/messages
+    BO->>RT: internal API (service token, user, company)
+    RT->>RT: check membership, store message, commit
+    RT-->>B: /user/queue/chat — new message
+    RT-->>B: /user/queue/chat-unread — unread total
+    BO-->>A: stored message
+```
+
+**Matter channels follow the team.** Team, matter, company and account events create a durable sync request in `psp-realtime`; a worker asks the backoffice for the current team and applies it with retries, and a nightly check covers anything missed. Someone who leaves the team loses the channel and its history.
+
+**Live details.** Presence (who is online in the company) and the typing indicator are kept in memory only and never stored. Typing is the only message a client may send over the WebSocket; the gateway checks membership and forwards at most one start per second. History is paged by message (keyset), replies quote the original as it is now and jump to it on click, and only one's own messages can be edited or deleted. Creating groups, changing members and deleting messages go to the audit log without the text of any message.
+
+**Files.** A file starts uploading as soon as it is chosen (up to 10 per message, 20 MB each) and is attached when the message is sent; until then only its uploader can see it. Files go to Alfresco through the outbox like every other document, into a separate `chat` folder per conversation that inherits no company roles: a direct or group conversation is readable by an Alfresco group that mirrors its members, a matter channel by the matter team group. The full-text search leaves chat files out. Until Alfresco confirms the upload, the file is served from the backoffice cache; images and PDFs open in the browser in a sandbox, everything else downloads. A periodic cleanup removes the files of deleted messages and conversations and files never sent.
 
 ### Electronic Invoicing (SEF) Flow
 
@@ -770,7 +799,7 @@ Integration tests against real PostgreSQL with Testcontainers, frontend unit tes
 | Expenses from fiscal receipts (camera scan, photo and PDF upload, approval, matter disbursement) | Done; field testing with phones in progress |
 | Audit log and dashboard | Done |
 | E-mail notifications | Planned |
-| In-app chat (per user and per matter) | Planned |
+| In-app chat (direct, group and per matter, with files) | Done |
 
 ---
 
